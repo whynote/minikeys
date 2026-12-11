@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -49,6 +50,7 @@ namespace MiniKeys
         [DataMember] public int Height = 244;
         [DataMember] public bool Pinned = true;
         [DataMember] public bool FadeEnabled = true;
+        [DataMember(Name = "AutoFadeByPower")] public bool AutoFadeByKeyboard; // Keep settings from the first preview.
         [DataMember] public int FadeOpacityPercent = 30;
         [DataMember] public string VoiceInput = "wechat";
         [DataMember] public string Language = "zh";
@@ -56,6 +58,11 @@ namespace MiniKeys
 
         [OnDeserializing]
         private void BeforeLoad(StreamingContext context) { FadeEnabled = true; FadeOpacityPercent = 30; VoiceInput = "wechat"; Language = "zh"; }
+
+        internal static bool IsFadeEnabled(bool manual, bool automatic, bool externalKeyboardConnected)
+        {
+            return automatic ? externalKeyboardConnected : manual;
+        }
 
         internal static Settings Load()
         {
@@ -157,6 +164,18 @@ namespace MiniKeys
         [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CM_Get_Device_ID_List_SizeW(out uint length, string filter, uint flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CM_Get_Device_ID_ListW(string filter, [Out] char[] ids, uint length, uint flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CM_Locate_DevNodeW(out uint node, string id, uint flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CM_Get_DevNode_PropertyW(uint node, ref DEVPROPKEY key, out uint type, [Out] byte[] value, ref uint size, uint flags);
+        [DllImport("cfgmgr32.dll", ExactSpelling = true)]
+        private static extern uint CM_Get_Parent(out uint parent, uint node, uint flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint CM_Get_Device_IDW(uint node, StringBuilder id, uint length, uint flags);
         internal static bool VoiceKeysHeld { get; private set; }
 
         [StructLayout(LayoutKind.Sequential)] internal struct INPUT { internal uint type; internal INPUTUNION data; }
@@ -167,6 +186,56 @@ namespace MiniKeys
         }
         [StructLayout(LayoutKind.Sequential)] internal struct KEYBDINPUT { internal ushort vk, scan; internal uint flags, time; internal UIntPtr extra; }
         [StructLayout(LayoutKind.Sequential)] internal struct MOUSEINPUT { internal int dx, dy; internal uint data, flags, time; internal UIntPtr extra; }
+        [StructLayout(LayoutKind.Sequential)] private struct DEVPROPKEY { internal Guid format; internal uint id; }
+
+        internal static bool HasExternalKeyboard()
+        {
+            const string keyboardClass = "{4d36e96b-e325-11ce-bfc1-08002be10318}";
+            const uint filters = 0x200 | 0x100; // CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT
+            uint length;
+            if (CM_Get_Device_ID_List_SizeW(out length, keyboardClass, filters) != 0 || length <= 1) return false;
+            var ids = new char[length];
+            if (CM_Get_Device_ID_ListW(keyboardClass, ids, length, filters) != 0) return false;
+
+            // DEVPKEY_Device_InLocalMachineContainer distinguishes integrated USB devices too.
+            var key = new DEVPROPKEY { format = new Guid("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c"), id = 4 };
+            var value = new byte[1];
+            foreach (string id in new string(ids).Split(new[] { '\0' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (IsKnownMouseKeyboardInterface(id)) continue;
+                uint node, type, size = 1;
+                if (CM_Locate_DevNodeW(out node, id, 0) != 0 ||
+                    CM_Get_DevNode_PropertyW(node, ref key, out type, value, ref size, 0) != 0 ||
+                    type != 0x11 || size != 1 || value[0] != 0) continue; // DEVPROP_TYPE_BOOLEAN, DEVPROP_FALSE
+                if (HasUsbOrBluetoothParent(node)) return true;
+            }
+            return false;
+        }
+
+        internal static bool IsKnownMouseKeyboardInterface(string id)
+        {
+            // This Madao USB mouse exposes keyboard interfaces for its extra functions.
+            const string mouse = "HID\\VID_2480&PID_6698";
+            return id.Length > mouse.Length && id.StartsWith(mouse, StringComparison.OrdinalIgnoreCase)
+                && (id[mouse.Length] == '&' || id[mouse.Length] == '\\');
+        }
+
+        private static bool HasUsbOrBluetoothParent(uint node)
+        {
+            var id = new StringBuilder(200); // MAX_DEVICE_ID_LEN
+            uint parent;
+            while (CM_Get_Parent(out parent, node, 0) == 0)
+            {
+                node = parent;
+                id.Length = 0;
+                if (CM_Get_Device_IDW(node, id, (uint)id.Capacity, 0) != 0) return false;
+                string instance = id.ToString();
+                if (instance.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase) ||
+                    instance.StartsWith("BTHENUM\\", StringComparison.OrdinalIgnoreCase) ||
+                    instance.StartsWith("BTHLEDEVICE\\", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
 
         internal static bool SendKey(KeySpec key)
         {
@@ -314,6 +383,7 @@ namespace MiniKeys
         private readonly ToolTip hints = new ToolTip();
         private readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer { Interval = 500 };
         private readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer { Interval = 50 };
+        private readonly System.Windows.Forms.Timer fadeConditionsTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         private readonly Icon appIcon = LoadAppIcon();
         private readonly NotifyIcon tray = new NotifyIcon();
         private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
@@ -323,6 +393,8 @@ namespace MiniKeys
         private bool ready;
         private bool layingOut, interacting, dialogOpen;
         private DateTime lastActivity = DateTime.UtcNow;
+        private bool externalKeyboardConnected;
+        private SettingsDialog activeSettingsDialog;
 
         private static Icon LoadAppIcon()
         {
@@ -363,6 +435,7 @@ namespace MiniKeys
             saveTimer.Tick += delegate { saveTimer.Stop(); Save(); };
             fadeTimer.Tick += delegate { UpdateFade(DateTime.UtcNow); };
             fadeTimer.Start();
+            fadeConditionsTimer.Tick += delegate { RefreshFadeConditions(); };
             MouseDown += delegate(object sender, MouseEventArgs e)
             {
                 TouchActivity();
@@ -376,7 +449,13 @@ namespace MiniKeys
         {
             get { var p = base.CreateParams; p.ExStyle = (p.ExStyle & ~0x00040000) | 0x08000000 | 0x00000080; return p; }
         }
-        protected override void OnShown(EventArgs e) { base.OnShown(e); tray.Visible = true; }
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            tray.Visible = true;
+            RefreshFadeConditions();
+            fadeConditionsTimer.Start();
+        }
         private void MinimizeToTray() { if (StopVoice()) { TouchActivity(); Save(); Hide(); } }
         private void RestoreFromTray()
         {
@@ -491,9 +570,28 @@ namespace MiniKeys
             return released;
         }
         internal void TouchActivity() { lastActivity = DateTime.UtcNow; if (Opacity != 1) Opacity = 1; }
+        private bool IsFadeEnabled()
+        {
+            return Settings.IsFadeEnabled(settings.FadeEnabled, settings.AutoFadeByKeyboard, externalKeyboardConnected);
+        }
+        private void RefreshFadeConditions()
+        {
+            if (!settings.AutoFadeByKeyboard && (activeSettingsDialog == null || !activeSettingsDialog.AutoFadeByKeyboard)) return;
+            UpdateFadeConditions(Native.HasExternalKeyboard(), DateTime.UtcNow);
+        }
+        internal void UpdateFadeConditions(bool keyboardConnected, DateTime now)
+        {
+            bool wasEnabled = IsFadeEnabled();
+            externalKeyboardConnected = keyboardConnected;
+            if (wasEnabled != IsFadeEnabled())
+            {
+                lastActivity = now; if (Opacity != 1) Opacity = 1;
+            }
+            if (activeSettingsDialog != null) activeSettingsDialog.UpdateFadeControls(keyboardConnected);
+        }
         internal void UpdateFade(DateTime now)
         {
-            if (!settings.FadeEnabled || Native.VoiceKeysHeld || WindowState != FormWindowState.Normal || interacting || dialogOpen || Bounds.Contains(Cursor.Position))
+            if (!IsFadeEnabled() || Native.VoiceKeysHeld || WindowState != FormWindowState.Normal || interacting || dialogOpen || Bounds.Contains(Cursor.Position))
             {
                 lastActivity = now; if (Opacity != 1) Opacity = 1; return;
             }
@@ -510,16 +608,21 @@ namespace MiniKeys
             {
                 dialog.Icon = dialogIcon;
                 dialog.TopMost = true;
+                activeSettingsDialog = dialog;
+                RefreshFadeConditions();
                 if (dialog.ShowDialog() != DialogResult.OK) return;
+                activeSettingsDialog = null;
                 settings.Keys = dialog.KeyText; settings.Columns = dialog.Columns; settings.FadeEnabled = dialog.FadeEnabled;
+                settings.AutoFadeByKeyboard = dialog.AutoFadeByKeyboard;
                 settings.FadeOpacityPercent = dialog.FadeOpacityPercent; settings.VoiceInput = dialog.VoiceInput;
                 settings.Language = dialog.Language;
+                RefreshFadeConditions();
                 ApplyLanguage();
                 RebuildKeys();
                 if (!Save()) MessageBox.Show(Ui.Text("设置已应用，但无法保存到：\n", "Settings applied, but could not save to:\n") + Settings.FilePath, Text);
             }
             }
-            finally { dialogOpen = false; TouchActivity(); }
+            finally { activeSettingsDialog = null; dialogOpen = false; TouchActivity(); }
         }
         private bool Save()
         {
@@ -539,6 +642,7 @@ namespace MiniKeys
         {
             if (disposing)
             {
+                if (fadeConditionsTimer != null) fadeConditionsTimer.Dispose();
                 if (tray != null) { tray.Visible = false; tray.Dispose(); }
                 if (trayMenu != null) trayMenu.Dispose();
             }
@@ -552,19 +656,30 @@ namespace MiniKeys
         private readonly TextBox keyText = new TextBox();
         private readonly NumericUpDown columns = new NumericUpDown { Minimum = 1, Maximum = 12 };
         private readonly CheckBox fade = new CheckBox { AutoSize = true };
+        private readonly CheckBox autoFadeByKeyboard = new CheckBox { AutoSize = true };
         private readonly NumericUpDown fadeOpacity = new NumericUpDown { Minimum = 1, Maximum = 100 };
         private readonly ComboBox voiceInput = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         private readonly ComboBox language = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         internal string KeyText { get { return keyText.Text.Trim(); } }
         internal int Columns { get { return (int)columns.Value; } }
-        internal bool FadeEnabled { get { return fade.Checked; } }
+        private bool manualFadeEnabled;
+        private bool externalKeyboardConnected;
+        internal bool FadeEnabled { get { return manualFadeEnabled; } }
+        internal bool AutoFadeByKeyboard { get { return autoFadeByKeyboard.Checked; } }
         internal int FadeOpacityPercent { get { return (int)fadeOpacity.Value; } }
         internal string VoiceInput { get { return voiceInput.SelectedIndex == 1 ? "windows" : "wechat"; } }
         internal string Language { get { return language.SelectedIndex == 1 ? "en" : "zh"; } }
+        internal void UpdateFadeControls(bool keyboardConnected)
+        {
+            externalKeyboardConnected = keyboardConnected;
+            fade.Enabled = !AutoFadeByKeyboard;
+            fade.Checked = Settings.IsFadeEnabled(manualFadeEnabled, AutoFadeByKeyboard, keyboardConnected);
+            fadeOpacity.Enabled = AutoFadeByKeyboard || fade.Checked;
+        }
         internal SettingsDialog(Settings settings)
         {
             Text = Ui.Text("自定义补键", "MiniKeys settings"); Font = new Font("Microsoft YaHei UI", 9);
-            ClientSize = new Size(430, 420); FormBorderStyle = FormBorderStyle.FixedDialog;
+            ClientSize = new Size(430, 480); FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false; StartPosition = FormStartPosition.CenterScreen;
             Controls.Add(new Label { Text = Ui.Text("要显示的按键（用空格分隔，可调整顺序）", "Keys to display (separated by spaces, in order)"), AutoSize = true, Location = new Point(18, 18) });
             keyText.Text = settings.Keys; keyText.SetBounds(20, 46, 388, 28); Controls.Add(keyText);
@@ -577,20 +692,26 @@ namespace MiniKeys
             voiceInput.SelectedIndex = settings.VoiceInput == "windows" ? 1 : 0; voiceInput.SetBounds(112, 202, 296, 28); Controls.Add(voiceInput);
             Controls.Add(new Label { Text = Ui.Text("界面语言", "Language"), AutoSize = true, Location = new Point(18, 244) });
             language.Items.AddRange(new object[] { "简体中文 / Chinese", "English" }); language.SelectedIndex = settings.Language == "en" ? 1 : 0; language.SetBounds(112, 240, 296, 28); Controls.Add(language);
-            fade.Text = Ui.Text("闲置 4 秒后淡化，鼠标回来恢复", "Fade after 4s away; restore on hover"); fade.Checked = settings.FadeEnabled; fade.Location = new Point(20, 286); Controls.Add(fade);
-            Controls.Add(new Label { Text = Ui.Text("淡化后不透明度", "Idle opacity"), AutoSize = true, Location = new Point(18, 326) });
-            fadeOpacity.Value = Math.Max(1, Math.Min(100, settings.FadeOpacityPercent)); fadeOpacity.Enabled = fade.Checked; fadeOpacity.SetBounds(152, 322, 70, 26); Controls.Add(fadeOpacity);
-            Controls.Add(new Label { Text = Ui.Text("%（数值越大越清楚）", "% (higher = clearer)"), AutoSize = true, Location = new Point(234, 326) });
-            fade.CheckedChanged += delegate { fadeOpacity.Enabled = fade.Checked; };
-            var reset = new Button { Text = Ui.Text("恢复 3 E D C", "Reset 3 E D C"), Location = new Point(20, 372), Size = new Size(116, 30) };
+            manualFadeEnabled = settings.FadeEnabled;
+            fade.Text = Ui.Text("闲置 4 秒后淡化，鼠标回来恢复", "Fade after 4s away and restore on hover"); fade.Location = new Point(20, 286); Controls.Add(fade);
+            autoFadeByKeyboard.Text = Ui.Text("根据外接键盘自动切换淡化", "Auto fade with an external keyboard");
+            autoFadeByKeyboard.Checked = settings.AutoFadeByKeyboard; autoFadeByKeyboard.Location = new Point(20, 314); Controls.Add(autoFadeByKeyboard);
+            Controls.Add(new Label { Text = Ui.Text("接上外接键盘后，闲置 4 秒淡化。\n没有外接键盘时保持清晰。", "Fade after 4s with an external keyboard.\nStay fully visible without one."), AutoSize = true, Location = new Point(38, 340) });
+            Controls.Add(new Label { Text = Ui.Text("淡化后不透明度", "Idle opacity"), AutoSize = true, Location = new Point(18, 386) });
+            fadeOpacity.Value = Math.Max(1, Math.Min(100, settings.FadeOpacityPercent)); fadeOpacity.SetBounds(152, 382, 70, 26); Controls.Add(fadeOpacity);
+            Controls.Add(new Label { Text = Ui.Text("%（数值越大越清楚）", "% (higher = clearer)"), AutoSize = true, Location = new Point(234, 386) });
+            fade.CheckedChanged += delegate { if (!AutoFadeByKeyboard) manualFadeEnabled = fade.Checked; fadeOpacity.Enabled = AutoFadeByKeyboard || fade.Checked; };
+            autoFadeByKeyboard.CheckedChanged += delegate { UpdateFadeControls(externalKeyboardConnected); };
+            UpdateFadeControls(externalKeyboardConnected);
+            var reset = new Button { Text = Ui.Text("恢复 3 E D C", "Reset 3 E D C"), Location = new Point(20, 432), Size = new Size(116, 30) };
             reset.Click += delegate { keyText.Text = "3 E D C"; columns.Value = 1; };
-            var ok = new Button { Text = Ui.Text("保存", "Save"), Location = new Point(244, 372), Size = new Size(78, 30) };
+            var ok = new Button { Text = Ui.Text("保存", "Save"), Location = new Point(244, 432), Size = new Size(78, 30) };
             ok.Click += delegate
             {
                 try { KeyMap.Parse(KeyText); DialogResult = DialogResult.OK; }
                 catch (ArgumentException error) { MessageBox.Show(this, error.Message, Ui.Text("检查按键", "Check key names"), MessageBoxButtons.OK, MessageBoxIcon.Information); }
             };
-            var cancel = new Button { Text = Ui.Text("取消", "Cancel"), DialogResult = DialogResult.Cancel, Location = new Point(330, 372), Size = new Size(78, 30) };
+            var cancel = new Button { Text = Ui.Text("取消", "Cancel"), DialogResult = DialogResult.Cancel, Location = new Point(330, 432), Size = new Size(78, 30) };
             Controls.AddRange(new Control[] { reset, ok, cancel }); AcceptButton = ok; CancelButton = cancel;
         }
     }

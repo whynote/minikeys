@@ -10,13 +10,13 @@ MiniKeys is a lightweight Windows utility that puts a few customizable keys on s
 
 ![MiniKeys v1.2.0 in its default vertical layout](docs/images/v1.2.0.png)
 
-v1.2.1 keeps this layout and uses a blue-and-white mini-keyboard icon for the executable, window, and system tray.
+The current version keeps this layout and uses a blue-and-white mini-keyboard icon for the executable, window, and system tray.
 
 The defaults are **Chinese interface, WeChat voice input, and a vertical four-key layout**, initially **60 × 244 pixels**. To use English, click the **gear**, select **English** in the language dropdown, and save. The change applies immediately and is remembered. Interface language and voice input method are separate settings.
 
 ## Download and run
 
-1. Open the [latest release](https://github.com/whynote/minikeys/releases/latest), download `MiniKeys-v1.2.1-win-portable.zip`, and extract it.
+1. Open the [latest release](https://github.com/whynote/minikeys/releases/latest), download `MiniKeys-v1.2.2-win-portable.zip`, and extract it.
 2. Run `MiniKeys.exe`. No installation is required. The window stays on top by default.
 3. Click the text field you want to type into, then click a key in MiniKeys.
 
@@ -50,6 +50,8 @@ Click the **gear** to open settings. Key names are separated by spaces, for exam
 Set **keys per row** to `1` for a vertical stack, `4` for a four-key horizontal row, or `2` for two columns. The reset button restores `3 E D C` in one column. Save to apply your changes.
 
 Select **English** for the interface language. This does not change the voice input method. Idle fading is enabled by default. A higher **idle opacity** value keeps the window clearer; 100% keeps it fully opaque. Fading is suspended while the WeChat shortcut is held.
+
+**Auto fade with an external keyboard** is new in v1.2.2 and off by default. Enable it and save to fade after 4 seconds away when Windows detects an external keyboard. The keypad stays fully opaque without one, regardless of power source. Turn off the option to restore your manual fade setting. Detection uses Windows device information for external USB and Bluetooth keyboards. Some wireless receivers can still appear connected after the keyboard is turned off.
 
 Supported key names are case-insensitive:
 
@@ -100,8 +102,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 Build without arguments to create the unified `MiniKeys.exe`; choose the voice input method in application settings. Source: [src/MiniKeys.cs](src/MiniKeys.cs). See the [English test guide](tests/README.en.md) for validation details. The image above is rendered from the application's controls; it is not a desktop screenshot and does not show transparency composition.
 
-The user confirmed the tray preview works in actual use. This release adds the dedicated app icon without triggering voice tests again. Windows voice input and Windows 11 remain untested.
-
-97 configuration and component checks pass without triggering voice input, including embedded and executable icons, tray cleanup, and the 1%–100% opacity range.
+The user confirmed that the keypad stays fully opaque with the Madao USB mouse connected and no external keyboard. All 134 pre-release configuration and component checks passed, covering external-keyboard fading, settings compatibility, and the mouse detection fix, without triggering voice input.
 
 See [CHANGELOG.en.md](CHANGELOG.en.md) for version history. This project uses the [MIT license](LICENSE).

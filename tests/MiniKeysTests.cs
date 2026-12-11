@@ -105,13 +105,38 @@ internal static class MiniKeysTests
         Check((int)Get(settings, "Columns") == 1 && (int)Get(settings, "Width") == 60 && (int)Get(settings, "Height") == 244, "new settings use the compact vertical layout");
         Check((string)Get(settings, "Language") == "zh" && (string)Get(settings, "VoiceInput") == "wechat", "new settings default to Chinese UI and WeChat voice input");
         Check((bool)Get(settings, "FadeEnabled") && (int)Get(settings, "FadeOpacityPercent") == 30, "new settings enable idle fading at 30 percent opacity");
+        Check(!(bool)Get(settings, "AutoFadeByKeyboard"), "automatic fading by external keyboard is off by default");
+        foreach (bool manualFade in new[] { false, true })
+        {
+            Check(new[] { false, true }.All(external =>
+                (bool)Call(Type("Settings"), null, "IsFadeEnabled", manualFade, false, external) == manualFade),
+                "with automation off, the manual fade choice applies regardless of the external keyboard: " + manualFade);
+            Check(!(bool)Call(Type("Settings"), null, "IsFadeEnabled", manualFade, true, false),
+                "with automation on, staying clear without an external keyboard overrides the manual choice: " + manualFade);
+            Check((bool)Call(Type("Settings"), null, "IsFadeEnabled", manualFade, true, true),
+                "with automation on, a connected external keyboard enables fading regardless of the manual choice: " + manualFade);
+        }
+        Type native = Type("Native");
+        foreach (string mouseInterface in new[] {
+            @"HID\VID_2480&PID_6698&MI_00\EXAMPLE",
+            @"HID\VID_2480&PID_6698&MI_02&Col03\EXAMPLE",
+            @"hid\vid_2480&pid_6698\example"
+        })
+            Check((bool)Call(native, null, "IsKnownMouseKeyboardInterface", mouseInterface), "ignore the mouse's HID keyboard interface: " + mouseInterface);
+        foreach (string otherDevice in new[] {
+            @"HID\VID_046D&PID_C31C&MI_00\EXAMPLE",
+            @"HID\VID_2480&PID_6699&MI_02&Col03\EXAMPLE",
+            @"HID\VID_2480&PID_66980&MI_00\EXAMPLE",
+            @"USB\VID_2480&PID_6698\EXAMPLE"
+        })
+            Check(!(bool)Call(native, null, "IsKnownMouseKeyboardInterface", otherDevice), "preserve devices outside the exact HID product match: " + otherDevice);
         Set(settings, "Keys", "E 3 Backspace"); Set(settings, "Columns", 2);
         Set(settings, "X", 173); Set(settings, "Y", 241); Set(settings, "Width", 347); Set(settings, "Height", 183); Set(settings, "Pinned", false);
-        Set(settings, "FadeEnabled", false); Set(settings, "FadeOpacityPercent", 70);
+        Set(settings, "FadeEnabled", false); Set(settings, "AutoFadeByKeyboard", true); Set(settings, "FadeOpacityPercent", 70);
         Set(settings, "VoiceInput", "windows"); Set(settings, "Language", "en");
         Check((bool)Call(Type("Settings"), settings, "Save"), "save to isolated configuration path");
         var loaded = Call(Type("Settings"), null, "Load");
-        Check(new[] { "Keys", "Columns", "X", "Y", "Width", "Height", "Pinned", "FadeEnabled", "FadeOpacityPercent", "VoiceInput", "Language" }.All(n => Object.Equals(Get(settings, n), Get(loaded, n))), "keys, layout, bounds, pin, fade, voice mode and UI language persist");
+        Check(new[] { "Keys", "Columns", "X", "Y", "Width", "Height", "Pinned", "FadeEnabled", "AutoFadeByKeyboard", "FadeOpacityPercent", "VoiceInput", "Language" }.All(n => Object.Equals(Get(settings, n), Get(loaded, n))), "keys, layout, bounds, pin, fade settings, voice mode and UI language persist");
         File.WriteAllText((string)settingsPath.GetValue(null), "{\"Keys\":\"3 E D C\",\"Columns\":1,\"X\":173,\"Y\":241,\"Width\":196,\"Height\":158,\"Pinned\":true}");
         loaded = Call(Type("Settings"), null, "Load");
         Check((bool)Get(loaded, "FadeEnabled") && (int)Get(loaded, "FadeOpacityPercent") == 30 && (string)Get(loaded, "Language") == "zh" && (string)Get(loaded, "VoiceInput") == "wechat", "v1 configuration receives defaults for missing fade, voice and language fields");
@@ -119,6 +144,10 @@ internal static class MiniKeysTests
         File.WriteAllText((string)settingsPath.GetValue(null), "{\"Keys\":\"3 E D C\",\"Columns\":4,\"Width\":284,\"Height\":104,\"FadeEnabled\":false,\"FadeOpacityPercent\":65,\"VoiceInput\":\"windows\"}");
         loaded = Call(Type("Settings"), null, "Load");
         Check(!(bool)Get(loaded, "FadeEnabled") && (int)Get(loaded, "FadeOpacityPercent") == 65 && (string)Get(loaded, "VoiceInput") == "windows" && (int)Get(loaded, "Columns") == 4, "upgrade preserves existing fade, voice and horizontal layout choices");
+        Check(!(bool)Get(loaded, "AutoFadeByKeyboard"), "upgrading earlier settings leaves keyboard automation off");
+        File.WriteAllText((string)settingsPath.GetValue(null), "{\"Keys\":\"3 E D C\",\"Columns\":1,\"FadeEnabled\":false,\"AutoFadeByPower\":true}");
+        loaded = Call(Type("Settings"), null, "Load");
+        Check((bool)Get(loaded, "AutoFadeByKeyboard") && !(bool)Get(loaded, "FadeEnabled"), "the prior preview's opt-in enables keyboard automation without changing the manual preference");
         foreach (int opacity in new[] { -5, 120 })
         {
             File.WriteAllText((string)settingsPath.GetValue(null), "{\"Keys\":\"3 E D C\",\"FadeOpacityPercent\":" + opacity + ",\"Language\":\"unknown\",\"VoiceInput\":\"unknown\"}");
@@ -289,6 +318,7 @@ internal static class MiniKeysTests
                 Set(settings, "FadeEnabled", false); keyboard.Opacity = 0.65;
                 Call(Type("KeyboardWindow"), keyboard, "UpdateFade", now);
                 Check(keyboard.Opacity == 1, "disabling fade restores and retains full opacity");
+                KeyboardFadeTests(keyboard, settings);
                 CheckToolWindowStyle(keyboard, "opacity updates preserve the tool-window and no-activate styles");
 
                 Rectangle normalBounds = new Rectangle(173, 241, keyboard.Width, keyboard.Height);
@@ -339,6 +369,36 @@ internal static class MiniKeysTests
         }
     }
 
+    private static void KeyboardFadeTests(Form keyboard, object settings)
+    {
+        Type windowType = Type("KeyboardWindow");
+        DateTime now = DateTime.UtcNow;
+        Set(settings, "AutoFadeByKeyboard", true);
+        Set(settings, "FadeOpacityPercent", 30);
+        Call(windowType, keyboard, "UpdateFadeConditions", false, now);
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(20));
+        Check(keyboard.Opacity == 1, "the floating keypad stays fully opaque after the idle delay without an external keyboard");
+        Call(windowType, keyboard, "UpdateFadeConditions", true, now.AddSeconds(40));
+        Call(windowType, keyboard, "UpdateFadeConditions", true, now.AddSeconds(43));
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(43.9));
+        Check(keyboard.Opacity == 1, "connecting an external keyboard starts a fresh four-second delay");
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(44));
+        Check(keyboard.Opacity < 1, "an external keyboard enables fading after the delay even when the saved manual choice is off");
+        Call(windowType, keyboard, "UpdateFadeConditions", false, now.AddSeconds(45));
+        Check(keyboard.Opacity == 1, "disconnecting the external keyboard restores full opacity immediately");
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(50));
+        Check(keyboard.Opacity == 1, "the floating keypad remains fully opaque after disconnecting the external keyboard");
+        Call(windowType, keyboard, "UpdateFadeConditions", true, now.AddSeconds(51));
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(54.9));
+        Check(keyboard.Opacity == 1, "reconnecting an external keyboard starts a new four-second delay");
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(55));
+        Check(keyboard.Opacity < 1, "reconnecting an external keyboard enables fading after the delay");
+        Check(!(bool)Get(settings, "FadeEnabled"), "external keyboard changes leave the manual fade choice unchanged");
+        Set(settings, "AutoFadeByKeyboard", false);
+        Call(windowType, keyboard, "UpdateFade", now.AddSeconds(56));
+        Check(keyboard.Opacity == 1, "turning automation off restores the saved manual choice even with an external keyboard");
+    }
+
     private static void SettingsDialogTests()
     {
         foreach (string language in new[] { "zh", "en" })
@@ -356,6 +416,19 @@ internal static class MiniKeysTests
                 var opacityControl = (NumericUpDown)Get(dialog, "fadeOpacity");
                 Check(opacityControl.Minimum == 1 && opacityControl.Maximum == 100, "settings allow the full 1 to 100 percent opacity range: " + language);
                 Check(dialog.Controls.Cast<Control>().All(c => dialog.ClientRectangle.Contains(c.Bounds)), "settings controls fit inside the dialog: " + language);
+                var automatic = (CheckBox)Get(dialog, "autoFadeByKeyboard");
+                var manual = (CheckBox)Get(dialog, "fade");
+                Check(!automatic.Checked && manual.Enabled && manual.Checked && opacityControl.Enabled && !String.IsNullOrEmpty(automatic.Text), "settings retain a manual fade control by default: " + language);
+                Call(Type("SettingsDialog"), dialog, "UpdateFadeControls", false);
+                automatic.Checked = true;
+                Check(!manual.Enabled && !manual.Checked && opacityControl.Enabled, "keyboard automation shows the fade switch off and read-only without an external keyboard: " + language);
+                Call(Type("SettingsDialog"), dialog, "UpdateFadeControls", true);
+                Check(!manual.Enabled && manual.Checked && opacityControl.Enabled, "the settings switch follows connection of an external keyboard while the dialog is open: " + language);
+                Call(Type("SettingsDialog"), dialog, "UpdateFadeControls", false);
+                Check(!manual.Enabled && !manual.Checked, "the settings switch follows removal of the external keyboard: " + language);
+                Check((bool)Type("SettingsDialog").GetProperty("FadeEnabled", Members).GetValue(dialog, null) && !(bool)Get(settings, "AutoFadeByKeyboard"), "the dialog retains the manual fade choice and stages automation changes until saved: " + language);
+                automatic.Checked = false;
+                Check(manual.Enabled && manual.Checked && opacityControl.Enabled, "disabling keyboard automation restores the manual fade choice: " + language);
                 ((ComboBox)Get(dialog, "language")).SelectedIndex = language == "en" ? 0 : 1;
                 Check((string)Type("SettingsDialog").GetProperty("Language", Members).GetValue(dialog, null) == (language == "en" ? "zh" : "en") && (string)Get(settings, "Language") == language && (string)Type("Ui").GetField("Language", Members).GetValue(null) == language, "language dropdown changes are staged until settings are saved: " + language);
                 Check(!dialog.Visible, "settings component never displays its window: " + language);

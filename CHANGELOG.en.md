@@ -2,6 +2,11 @@
 
 [中文](CHANGELOG.md) · [Back to the English guide](README.en.md)
 
+## v1.2.2 · 2026-12-11
+
+- Add optional automatic idle fading based on external keyboard presence. The keypad stays fully opaque without an external keyboard, regardless of power source. The option is off by default and preserves the manual fade preference.
+- Prevent a Madao USB mouse's keyboard interfaces from triggering idle fading.
+
 ## v1.2.1 · 2026-10-27
 
 - Hide the floating keypad from Alt+Tab and the taskbar to reduce window-switching clutter.
